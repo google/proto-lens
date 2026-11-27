@@ -160,8 +160,6 @@ data MessageInfo n = MessageInfo
     , messageUnknownFields :: OccNameStr
       -- ^ The name of the Haskell field in this message that holds the
       -- unknown fields.
-    , groupFieldNumber :: Maybe Int32
-      -- ^ The number of the field that holds this message, if it is a group.
     } deriving Functor
 
 data ServiceInfo = ServiceInfo
@@ -194,6 +192,16 @@ data FieldInfo = FieldInfo
     , fieldFeatures :: FeatureSet
       -- ^ The resolved Protobuf Editions features of this field, including
       -- the features inherited from its file, enclosing messages and oneof.
+    , fieldIsDelimitedMessage :: Bool
+      -- ^ Whether this is a message field that uses the tag-delimited wire
+      -- format because of @features.message_encoding = DELIMITED@.
+      -- (Legacy proto2 groups have type @TYPE_GROUP@ instead.)
+    , fieldIsGroupLike :: Bool
+      -- ^ Whether this is a DELIMITED message field that looks like a proto2
+      -- group: it is named after its type, which is nested in the same
+      -- message.  Like proto2 groups, such fields use the type name in text
+      -- format, so that migrating to Editions does not change the generated
+      -- code.
     }
 
 -- | How a field is stored inside of the proto message.
@@ -351,7 +359,7 @@ collectDefinitions fd = do
   features <- fileFeatures fd
   return $ Map.fromList $ concatMap flatten $
     messageAndEnumDefs
-        features protoPrefix hsPrefix Map.empty
+        features protoPrefix hsPrefix
         (fd ^. #messageType) (fd ^. #enumType)
 
 collectServices :: FileDescriptorProto -> [ServiceInfo]
@@ -379,24 +387,22 @@ collectServices fd = fmap (toServiceInfo $ fd ^. #package) $ fd ^. #service
 
 messageAndEnumDefs ::
     FeatureSet -> Text -> String
-    -> GroupMap
-        -- ^ Group fields of the parent message (if any).
     -> [DescriptorProto]
     -> [EnumDescriptorProto]
     -> Forest (Text, Definition OccNameStr)
         -- ^ Organized as a list of trees, to make it possible for callers
         -- to get the immediate child nested types.
-messageAndEnumDefs features protoPrefix hsPrefix groups messages enums
-    = map (messageDefs features protoPrefix hsPrefix groups) messages
+messageAndEnumDefs features protoPrefix hsPrefix messages enums
+    = map (messageDefs features protoPrefix hsPrefix) messages
         ++ map
             (flip Node [] -- Enums have no sub-definitions
                 . enumDef features protoPrefix hsPrefix)
             enums
 
 -- | Generate the definitions for a message and its nested types (if any).
-messageDefs :: FeatureSet -> Text -> String -> GroupMap -> DescriptorProto
+messageDefs :: FeatureSet -> Text -> String -> DescriptorProto
             -> Tree (Text, Definition OccNameStr)
-messageDefs features protoPrefix hsPrefix groups d
+messageDefs features protoPrefix hsPrefix d
     = Node (protoName, thisDef) subDefs
   where
     protoName = protoPrefix <> d ^. #name
@@ -414,18 +420,23 @@ messageDefs features protoPrefix hsPrefix groups d
             , messageOneofFields = oneofs
             , messageUnknownFields =
                   fromString $ "_" ++ hsPrefix' ++ "_unknownFields"
-            , groupFieldNumber = Map.lookup protoName groups
             }
     plainFields = map plainField $ Map.findWithDefault [] Nothing allFields
-    oneofs = collectOneofFields features' hsPrefix' d allFields
+    oneofs = collectOneofFields features' protoName hsPrefix' d allFields
     plainField f =
-        let info = fieldInfo features' hsPrefix' f
-        in PlainFieldInfo (fieldKind mapEntries info) info
+        let info = fieldInfo features' protoName isMapEntry hsPrefix' f
+        in case fieldKind mapEntries info of
+            -- Map fields always use length-prefixed encoding,
+            -- even if the file sets message_encoding = DELIMITED.
+            kind@MapField{} ->
+                PlainFieldInfo kind info { fieldIsDelimitedMessage = False
+                                         , fieldIsGroupLike = False }
+            kind -> PlainFieldInfo kind info
+    isMapEntry = d ^. #options . #mapEntry
     subDefs = messageAndEnumDefs
                     features'
                     (protoName <> ".")
                     hsPrefix'
-                    (collectGroupFields $ d ^. #field)
                     (d ^. #nestedType)
                     (d ^. #enumType)
     -- For efficiency, only look for map entries within the immediate
@@ -453,31 +464,34 @@ collectMapEntries defs =
     Map.fromList
         [(protoName, e) | (protoName, d) <- defs, Just e <- [mapEntryInfo d]]
 
--- | A map whose keys are the proto type names of the groups in a message,
--- and values are the field numbers for those groups.
--- (Every group corresponds to exactly one message field.)
-type GroupMap = Map.Map Text Int32
-
-collectGroupFields :: [FieldDescriptorProto] -> GroupMap
-collectGroupFields fs = Map.fromList
-    [ (f ^. #typeName, f ^. #number)
-    | f <- fs
-    , (f ^. #type' == FieldDescriptorProto'TYPE_GROUP) ||
-      -- Message fields with DELIMITED encoding are the same as proto2 groups.
-      (f ^. #options . #features . #messageEncoding == FeatureSet'DELIMITED)
-    ]
-
 -- | Collects information about a field.
 fieldInfo ::
     FeatureSet  -- ^ Resolved features of the parent message or oneof.
+    -> Text  -- ^ Proto name of the parent message, e.g. ".pkg.Msg".
+    -> Bool  -- ^ Whether the parent message is a map entry.
     -> String -> FieldDescriptorProto -> FieldInfo
-fieldInfo parentFeatures hsPrefix f = FieldInfo
+fieldInfo parentFeatures parentProtoName inMapEntry hsPrefix f = FieldInfo
     { fieldDescriptor = f
     , fieldName = mkFieldName hsPrefix $ f ^. #name
-      -- Include field-scope feature overrides.
-    , fieldFeatures =
-          withOverrides (f ^. #options . #maybe'features) parentFeatures
+    , fieldFeatures = features
+    , fieldIsDelimitedMessage = isDelimited
+    , fieldIsGroupLike = isDelimited && isGroupLike
     }
+  where
+    -- Include field-scope feature overrides.
+    features = withOverrides (f ^. #options . #maybe'features) parentFeatures
+    -- Matches protoc: the keys and values of map entries
+    -- are always length-prefixed.
+    isDelimited =
+        f ^. #type' == FieldDescriptorProto'TYPE_MESSAGE
+        && not inMapEntry
+        && features ^. #messageEncoding == FeatureSet'DELIMITED
+    -- Matches IsGroupLike in the C++ implementation: the field is named after
+    -- its type, which is nested in the same message (and thus file).
+    typeShortName = snd $ T.breakOnEnd "." $ f ^. #typeName
+    isGroupLike =
+        f ^. #name == toLower typeShortName
+        && f ^. #typeName == parentProtoName <> "." <> typeShortName
 
 fieldKind :: Map.Map Text MapEntryInfo -> FieldInfo -> FieldKind
 fieldKind mapEntries info = case f ^. #label of
@@ -517,10 +531,10 @@ fieldKind mapEntries info = case f ^. #label of
         ]
 
 collectOneofFields
-    :: FeatureSet -> String -> DescriptorProto
+    :: FeatureSet -> Text -> String -> DescriptorProto
     -> Map.Map (Maybe Int32) [FieldDescriptorProto]
     -> [OneofInfo]
-collectOneofFields features hsPrefix d allFields
+collectOneofFields features protoName hsPrefix d allFields
     = catMaybes $ zipWith oneofMaybe [0..] $ d ^. #oneofDecl
   where
     oneofMaybe :: Int32 -> OneofDescriptorProto -> Maybe OneofInfo
@@ -543,7 +557,8 @@ collectOneofFields features hsPrefix d allFields
     oneofCase oneofFeatures f =
         let consName = hsPrefix ++ hsNameUnique subdefCons (f ^. #name)
         in OneofCase
-            { caseField = fieldInfo oneofFeatures hsPrefix f
+            -- Map entries never contain oneofs.
+            { caseField = fieldInfo oneofFeatures protoName False hsPrefix f
             , caseConstructorName =
                   -- Note: oneof case constructors aren't prefixed
                   -- by the oneof name; field names (even inside

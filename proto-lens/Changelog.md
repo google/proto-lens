@@ -5,6 +5,8 @@
   the Protobuf Editions feature `message_encoding = DELIMITED`.
 - Add `skipBytes`, `bytesRemaining` and `lookAhead` to
   `Data.ProtoLens.Encoding.Parser`.
+- Expand `google.protobuf.Any` fields in text format even if they are groups
+  or use `message_encoding = DELIMITED`.
 
 ## v0.7.1.7
 - Relax upper bounds for ghc-9.10.
