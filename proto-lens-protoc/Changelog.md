@@ -1,6 +1,10 @@
 # Changelog for `proto-lens-protoc`
 
 ## Unreleased
+- Validate derived Haskell module names for generated files and their direct
+  imports up front (returning a `CodeGeneratorResponse` error instead of
+  emitting invalid Haskell source), and emit the auto-generated file header as
+  a sanitized single-line `--` comment instead of a `{- ... -}` block comment.
 - Fully support `message_encoding = DELIMITED` and feature inheritance for
   Protobuf Editions:
   - Resolve features through the whole file > message > oneof > field
