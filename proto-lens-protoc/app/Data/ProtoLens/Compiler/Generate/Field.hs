@@ -14,15 +14,18 @@ module Data.ProtoLens.Compiler.Generate.Field
     , fieldEncoding
     , lengthy
     , groupEnd
+    , delimited
     , isolatedLengthy
     ) where
 
+import Data.Int (Int32)
 import Data.Text (unpack)
 import Data.Word (Word8)
 import Lens.Family2
 import Proto.Google.Protobuf.Descriptor (FieldDescriptorProto'Type(..))
 
 import Data.ProtoLens.Compiler.Definitions
+import Data.ProtoLens.Encoding.Wire (joinTypeAndTag)
 
 import GHC.SourceGen
 
@@ -126,19 +129,34 @@ lengthy = FieldEncoding
                     @@ (fromIntegral' @@ len)
         ]
 
-group :: FieldEncoding
-group = FieldEncoding
-            { wireType = 3
-            , buildFieldType = var "Data.ProtoLens.buildMessage"
-            , parseFieldType = var "Data.ProtoLens.parseMessage"
-            }
-
 groupEnd :: FieldEncoding
 groupEnd = FieldEncoding
             { wireType = 4
             , buildFieldType = var "Prelude.const" @@ var "Data.Monoid.mempty"
             , parseFieldType = var "Prelude.return" @@ unit
             }
+
+-- | A group, or a message field with @features.message_encoding = DELIMITED@,
+-- with the given field number.  These are encoded in the tag-delimited
+-- format.
+--
+-- The message type may also be used by other fields (including
+-- length-prefixed ones), so the terminating END_GROUP tag is handled here
+-- rather than by the message's own encoding.
+delimited :: Int32 -> FieldEncoding
+delimited num = FieldEncoding
+            { wireType = 3
+            , buildFieldType = lambda [msg]
+                $ var "Data.Monoid.<>"
+                    @@ (var "Data.ProtoLens.buildMessage" @@ msg)
+                    @@ (putVarInt' @@ int endTag)
+            , parseFieldType = var "Data.ProtoLens.Encoding.Wire.parseDelimited"
+                @@ (var "Data.ProtoLens.Encoding.Wire.Tag" @@ int (fromIntegral num))
+                @@ var "Data.ProtoLens.parseMessage"
+            }
+  where
+    msg = bvar "msg"
+    endTag = fromIntegral $ joinTypeAndTag (fromIntegral num) (wireType groupEnd)
 
 -- Wrap a field encoding  with Haskell functions that should always succeed.
 bijectField :: HsExpr' -> HsExpr' -> FieldEncoding -> FieldEncoding
@@ -194,7 +212,8 @@ fieldEncoding = \case
     FieldDescriptorProto'TYPE_BYTES -> lengthy
     FieldDescriptorProto'TYPE_STRING -> stringField
     FieldDescriptorProto'TYPE_MESSAGE -> message
-    FieldDescriptorProto'TYPE_GROUP -> group
+    -- The encoding of a group depends on its field number.
+    FieldDescriptorProto'TYPE_GROUP -> error "fieldEncoding: use delimited for groups"
 
 -- | A string, represented as Data.Text.Text.
 stringField :: FieldEncoding

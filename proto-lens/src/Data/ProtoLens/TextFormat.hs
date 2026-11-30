@@ -112,7 +112,8 @@ pprintField reg msg (FieldDescriptor name typeDescr accessor)
                                     & v .~ y
 
 pprintFieldValue :: Registry -> String -> FieldTypeDescriptor value -> value -> Doc
-pprintFieldValue reg name field@(MessageField MessageType) m
+-- Groups and DELIMITED message fields (GroupType) may also hold an Any.
+pprintFieldValue reg name field@(MessageField _) m
   | Just AnyMessageDescriptor { anyTypeUrlLens, anyValueLens } <- matchAnyMessage field,
     typeUri <- view anyTypeUrlLens m,
     fieldData <- view anyValueLens m,
@@ -125,8 +126,6 @@ pprintFieldValue reg name field@(MessageField MessageType) m
             , rbrace ]
   | otherwise =
       pprintSubmessage name (pprintMessageWithRegistry reg m)
-pprintFieldValue reg name (MessageField GroupType) m
-    = pprintSubmessage name (pprintMessageWithRegistry reg m)
 pprintFieldValue _ name (ScalarField f) x = named name $ pprintScalarValue f x
 
 named :: String -> Doc -> Doc
@@ -278,7 +277,7 @@ makeValue
     -> Either String value
 makeValue name _ (ScalarField f) v =
     first (("Error parsing field " ++ show name ++ ": ") ++) $ makeScalarValue f v
-makeValue name reg field@(MessageField MessageType) (Parser.MessageValue (Just typeUri) x)
+makeValue name reg field@(MessageField _) (Parser.MessageValue (Just typeUri) x)
     | Just AnyMessageDescriptor { anyTypeUrlLens, anyValueLens } <- matchAnyMessage field =
         case lookupRegistered typeUri reg of
           Nothing -> Left $ "Could not decode google.protobuf.Any for field "
