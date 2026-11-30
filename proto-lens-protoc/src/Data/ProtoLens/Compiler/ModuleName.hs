@@ -1,7 +1,9 @@
 module Data.ProtoLens.Compiler.ModuleName
-    ( protoModuleName ) where
+    ( protoModuleName
+    , isValidModuleName
+    ) where
 
-import Data.Char (toUpper)
+import Data.Char (isAlphaNum, isUpper, toUpper)
 import Data.List (intercalate)
 import System.FilePath
 
@@ -18,6 +20,18 @@ protoModuleName path = fixModuleName rawModuleName
     rawModuleName = intercalate "."
                         . (prefix :)
                         . splitDirectories $ dropExtension path
+
+-- | Check whether a string satisfies Haskell's dot-separated @conid@ module
+-- name syntax (e.g. @"Proto.Foo.Bar"@).
+isValidModuleName :: String -> Bool
+isValidModuleName = all isValidComponent . splitDots
+  where
+    splitDots str = case break (== '.') str of
+      (comp, "") -> [comp]
+      (comp, _ : rest) -> comp : splitDots rest
+    isValidComponent "" = False
+    isValidComponent (c:cs) = isUpper c && all isIdentChar cs
+    isIdentChar c = isAlphaNum c || c == '_' || c == '\''
 
 prefix :: String
 prefix = "Proto"
