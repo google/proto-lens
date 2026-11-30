@@ -9,6 +9,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 module Main where
 
+import Control.Monad (foldM)
 import Control.Monad.IO.Class (liftIO)
 import qualified Data.ByteString as B
 import Data.Map.Strict ((!))
@@ -61,7 +62,8 @@ main = do
 
 makeResponse :: DynFlags -> String -> CodeGeneratorRequest -> CodeGeneratorResponse
 makeResponse dflags prog request = let
-    outputFiles = generateFiles dflags header
+    outputFiles = parseOptions (request ^. #parameter) >>= \opts ->
+                  generateFiles opts dflags header
                       (request ^. #protoFile)
                       (request ^. #fileToGenerate)
     header :: FileDescriptorProto -> Text
@@ -74,9 +76,10 @@ makeResponse dflags prog request = let
     preamble = defMessage
                & #supportedFeatures .~
                  foldl (.|.) zeroBits (fmap (toEnum . fromEnum) features)
-               -- Do not process actual Protobuf Editions files yet.
+               -- Keep in sync with the editions whose feature defaults
+               -- are known by Data.ProtoLens.Compiler.Editions.Defaults.
                & #minimumEdition .~ fromIntegral (fromEnum EDITION_PROTO2)
-               & #maximumEdition .~ fromIntegral (fromEnum EDITION_2024)
+               & #maximumEdition .~ fromIntegral (fromEnum EDITION_2026)
     in case outputFiles of
          Right fs -> preamble & #file .~
            [ defMessage
@@ -86,14 +89,34 @@ makeResponse dflags prog request = let
            ]
          Left e -> preamble & #error .~ e
 
-generateFiles :: DynFlags -> (FileDescriptorProto -> Text)
+-- | Parses the comma-separated plugin parameter, e.g. from
+-- @protoc --haskell_out=opt1,opt2:out_dir@.
+--
+-- Fails on invalid values for known options.  Unknown options are ignored,
+-- as this plugin always has.
+parseOptions :: Text -> Either Text GenerateOptions
+parseOptions = foldM (flip parseOption) defaultGenerateOptions
+               . filter (not . T.null) . map T.strip . T.splitOn ","
+  where
+    parseOption p opts = case T.breakOn "=" p of
+        (name@"experimental_strip_nonfunctional_codegen", v) -> do
+            b <- parseBool name v
+            return opts { stripNonfunctionalCodegen = b }
+        _ -> Right opts
+    parseBool _ "" = Right True
+    parseBool _ "=true" = Right True
+    parseBool _ "=false" = Right False
+    parseBool name v = Left $ "Invalid value for plugin parameter "
+                              <> name <> ": " <> T.drop 1 v
+
+generateFiles :: GenerateOptions -> DynFlags -> (FileDescriptorProto -> Text)
               -> [FileDescriptorProto] -> [ProtoFileName]
               -> Either Text [(Text, Text)]
-generateFiles dflags header files toGenerate = do
+generateFiles opts dflags header files toGenerate = do
   filesByName <- analyzeProtoFiles files
 
   let modulesToBuild f =
-        generateModule (haskellModule f) (descriptor f) imports
+        generateModule opts (haskellModule f) (descriptor f) imports
             (publicImports f)
             (definitions f)
             (collectEnvFromDeps deps filesByName)
@@ -101,7 +124,13 @@ generateFiles dflags header files toGenerate = do
         where
           deps = descriptor f ^. #dependency
           imports = Set.toAscList $ Set.fromList
-                    $ map (haskellModule . (filesByName !)) deps
+                    $ map (haskellModule . (filesByName !))
+                    $ filter (not . skipImport) deps
+          -- Like the C++ and Java generators, don't import known feature
+          -- protos when stripping nonfunctional codegen, since migrating to
+          -- Editions may add imports of them.
+          skipImport dep = stripNonfunctionalCodegen opts
+                           && dep `elem` knownFeatureProtos
 
 
   -- The contents of the generated Haskell file for a given .proto file.
@@ -112,6 +141,14 @@ generateFiles dflags header files toGenerate = do
          , let f = filesByName ! fileName
          , modul <- modulesToBuild f
          ]
+
+-- | Protos that only define language-specific Editions features.
+-- Matches @IsKnownFeatureProto@ in protoc.
+knownFeatureProtos :: [ProtoFileName]
+knownFeatureProtos =
+    [ "google/protobuf/cpp_features.proto"
+    , "google/protobuf/java_features.proto"
+    ]
 
 moduleFilePath :: Text -> Text
 moduleFilePath n = T.replace "." "/" n <> ".hs"

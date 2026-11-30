@@ -19,6 +19,9 @@ main = defaultMain $ testGroup "tests"
     , testGroup "getWord32le" testGetWord32le
     , testGroup "failure" testFailure
     , testGroup "isolate" testIsolate
+    , testGroup "skipBytes" testSkipBytes
+    , testGroup "bytesRemaining" testBytesRemaining
+    , testGroup "lookAhead" testLookAhead
     ]
 
 testParser :: [TestTree]
@@ -79,6 +82,51 @@ testIsolate =
             == Right (bs, bs')
     , testProperty "negative length" $ \n ws ->
         n < 0 ==> counterexampleF isLeft $ runParser (isolate n getWord8) $ B.pack ws
+    ]
+
+testSkipBytes :: [TestTree]
+testSkipBytes =
+    [ testProperty "many" $ \bs bs' ->
+        runParser (skipBytes (length bs) >> manyTillEnd getWord8)
+            (B.pack (bs ++ bs'))
+            === Right bs'
+    , testProperty "negative length" $ \n ws ->
+        n < 0 ==> counterexampleF isLeft $ runParser (skipBytes n) $ B.pack ws
+    , testProperty "too long" $ \(Positive n) ws ->
+        counterexampleF isLeft $ runParser (skipBytes (length ws + n)) $ B.pack ws
+    , testProperty "isolate" $ \bs bs' ->
+        counterexampleF isLeft $
+            runParser (isolate (length bs) (skipBytes (length bs + 1)))
+                (B.pack (bs ++ 0 : bs'))
+    ]
+
+testBytesRemaining :: [TestTree]
+testBytesRemaining =
+    [ testProperty "all" $ \ws ->
+        runParser bytesRemaining (B.pack ws) === Right (length ws)
+    , testProperty "after getBytes" $ \bs bs' ->
+        runParser (getBytes (length bs) >> bytesRemaining) (B.pack (bs ++ bs'))
+            === Right (length bs')
+    , testProperty "isolate" $ \bs bs' ->
+        runParser (isolate (length bs) bytesRemaining) (B.pack (bs ++ bs'))
+            === Right (length bs)
+    ]
+
+testLookAhead :: [TestTree]
+testLookAhead =
+    [ testProperty "doesn't consume input" $ \ws ->
+        runParser ((,) <$> lookAhead (manyTillEnd getWord8)
+                       <*> manyTillEnd getWord8)
+            (B.pack ws)
+            === Right (ws, ws)
+    , testProperty "partial" $ \bs bs' ->
+        runParser ((,) <$> lookAhead (getBytes (length bs))
+                       <*> manyTillEnd getWord8)
+            (B.pack (bs ++ bs'))
+            === Right (B.pack bs, bs ++ bs')
+    , testProperty "failure" $ \ws ->
+        runParser (lookAhead (fail "abcde")) (B.pack ws)
+            === (Left "abcde" :: Either String ())
     ]
 
 -- Since this is a test, just implement the slow stack-heavy way.

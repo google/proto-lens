@@ -23,10 +23,7 @@ import GHC.SourceGen
 import Data.ProtoLens.Compiler.Definitions
 import Data.ProtoLens.Compiler.Generate.Field
 import Data.ProtoLens.Encoding.Wire (joinTypeAndTag)
-import Proto.Google.Protobuf.Descriptor
-  ( FieldDescriptorProto'Type(..)
-  , FeatureSet'MessageEncoding(..)
-  )
+import Proto.Google.Protobuf.Descriptor (FieldDescriptorProto'Type(..))
 
 generatedParser :: Env RdrNameStr -> MessageInfo OccNameStr -> HsExpr'
 generatedParser env m =
@@ -65,23 +62,10 @@ generatedParser env m =
     continue s = foldl (@@) (var loop) (loopArgs s)
 
     loopExpr
-        {- Group:
-            do
-              tag <- getVarInt
-              case tag of
-                {groupEndTag} -> {finish}
-                ... -- Regular message fields
-
-          TODO(#282): fail the parse if we find a group-end tag
-          with an incorrect field number.
-        -}
-        | Just g <- groupFieldNumber m = do'
-            [ tag <-- getVarInt'
-            , stmt $ case' tag $
-                match [int (groupEndTag g)] (finish m exprs)
-                    : parseTagCases continue exprs m
-            ]
-        {- Regular message type:
+        {- Groups and DELIMITED message fields are parsed with
+           Data.ProtoLens.Encoding.Wire.parseDelimited, which runs this
+           parser isolated to the bytes before the END_GROUP tag, so every
+           message type is parsed the same way:
               do
                 end <- atEnd
                 if end
@@ -90,7 +74,7 @@ generatedParser env m =
                         tag <- getVarInt
                         case tag of ...
         -}
-        | otherwise = do'
+        = do'
             [ end <-- var "Data.ProtoLens.Encoding.Bytes.atEnd"
             , stmt $
                 if' end (finish m exprs)
@@ -376,26 +360,12 @@ unknownFieldCase info loop x = match [wire] $ do' $
         else var "Data.ProtoLens.Encoding.Wire.parseTaggedValueFromWire" @@ wire
     ]
     ++
-    [ stmt $ case' y
-        [ match
-            [conP "Data.ProtoLens.Encoding.Wire.TaggedValue"
-                [utag, conP_ "Data.ProtoLens.Encoding.Wire.EndGroup"]]
-            $ var "Prelude.fail" @@
-                (var "Prelude.++"
-                    @@ string "Mismatched group-end tag number "
-                    @@ (var "Prelude.show" @@ utag))
-        , match [wildP] $ var "Prelude.return" @@ unit
-        ]
-    | Just _ <- [groupFieldNumber info]
-    ]
-    ++
     [ stmt . loop . updateParseState (over' unknownFields' (cons @@ y))
         $ x
     ]
   where
     wire = bvar "wire"
     y = bvar "y"
-    utag = bvar "utag"
 
 -- | An expression of type "b -> a -> a", corresponding to a Lens a b
 -- for this field.
@@ -460,13 +430,8 @@ generatedBuilder m =
                                 ++ map (buildOneofField x) (messageOneofFields m)
                             ++ [if messageDescriptor m ^. #options . #messageSetWireFormat
                                   then buildUnknownMessageSet x else buildUnknown x]
-                            ++ buildGroupEnd
   where
     x = bvar "_x" -- TODO: rename to "x" once it's always used
-    -- If this is a group, finish by emitting the end-group tag.
-    buildGroupEnd = [ putVarInt' @@ int (groupEndTag g)
-               | Just g <- [groupFieldNumber m]
-               ]
 
 buildUnknown :: HsExpr' -> HsExpr'
 buildUnknown x
@@ -606,9 +571,6 @@ fieldTag f = makeTag (fieldDescriptor f ^. #number) $ fieldInfoEncoding f
 packedFieldTag :: FieldInfo -> Integer
 packedFieldTag f = makeTag (fieldDescriptor f ^. #number) lengthy
 
-groupEndTag :: Int32 -> Integer
-groupEndTag num = makeTag num groupEnd
-
 -- | An expression that selects the overloaded field lens of this name.
 --
 -- field @"fieldName"
@@ -641,17 +603,12 @@ buildField = buildFieldType . fieldInfoEncoding
 fieldInfoEncoding :: FieldInfo -> FieldEncoding
 fieldInfoEncoding info
   -- In almost all cases, the encoding of a type is determined only by the type.
-  -- There is one exception introduced in Protobuf Editions, and this is the
-  -- ability to control the message encoding with "features.message_encoding".
-  | isMessage = messageEncoding
+  -- The exceptions are groups and, with Protobuf Editions, message fields
+  -- with "features.message_encoding = DELIMITED".  Both use the
+  -- tag-delimited wire format, which depends on the field number.
+  | fieldDescriptor info ^. #type' == FieldDescriptorProto'TYPE_GROUP
+    || fieldIsDelimitedMessage info = delimited $ fieldDescriptor info ^. #number
   | otherwise = fieldEncoding $ fieldDescriptor info ^. #type'
-  where
-    descriptor = fieldDescriptor info
-    isMessage = descriptor ^. #type' == FieldDescriptorProto'TYPE_MESSAGE
-    messageEncoding = case descriptor ^. #options . #features . #messageEncoding of
-      -- DELIMITED encoding is the same as proto2 group encoding.
-      FeatureSet'DELIMITED -> fieldEncoding FieldDescriptorProto'TYPE_GROUP
-      _ -> fieldEncoding FieldDescriptorProto'TYPE_MESSAGE
 
 growingType :: Env RdrNameStr -> FieldInfo -> HsType'
 growingType env f
