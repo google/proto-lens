@@ -54,6 +54,7 @@ library:
     - bytestring >= 0.10 && < 0.14
     - containers >= 0.5 && < 0.9
     - Cabal >= 3 && < 3.17
+    - Cabal-hooks >=3 && <3.20
     - deepseq >=1.4 && <1.6
     - directory >= 1.2 && < 1.4
     - filepath >= 1.4 && < 1.6
@@ -66,4 +67,5 @@ library:
     - text >= 1.2 && < 2.2
   exposed-modules:
     - Data.ProtoLens.Setup
+    - Data.ProtoLens.SetupHooks
 
