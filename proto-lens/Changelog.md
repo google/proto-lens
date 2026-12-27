@@ -1,6 +1,10 @@
 # Changelog for `proto-lens`
 
 ## Unreleased
+- Bound recursion depth for speculative parsing of unknown length-delimited
+  fields (10 levels) and `google.protobuf.Any` expansion (100 levels) in
+  `Data.ProtoLens.TextFormat`, falling back to escaped byte strings or raw
+  `type_url`/`value` fields beyond the limit.
 - Add `Data.ProtoLens.Encoding.Wire.parseDelimited` for message fields with
   the Protobuf Editions feature `message_encoding = DELIMITED`.
 - Add `skipBytes`, `bytesRemaining` and `lookAhead` to
