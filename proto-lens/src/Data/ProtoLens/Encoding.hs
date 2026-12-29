@@ -4,6 +4,8 @@ module Data.ProtoLens.Encoding (
     encodeMessage,
     buildMessage,
     decodeMessage,
+    decodeMessageWithRecursionLimit,
+    defaultRecursionLimit,
     parseMessage,
     decodeMessageOrDie,
     -- ** Delimited messages
@@ -16,8 +18,9 @@ module Data.ProtoLens.Encoding (
 import System.IO (Handle)
 
 import Data.ProtoLens.Message (Message(..))
-import Data.ProtoLens.Encoding.Bytes (Parser, Builder)
+import Data.ProtoLens.Encoding.Bytes (Parser, Builder, defaultRecursionLimit)
 import qualified Data.ProtoLens.Encoding.Bytes as Bytes
+import Data.ProtoLens.Encoding.Parser.Internal (remainingRecursionDepth)
 
 import Control.Monad (when)
 import Control.Monad.Trans.Except (ExceptT(..), except, runExceptT, throwE)
@@ -28,10 +31,22 @@ import Data.Word (Word64)
 import Data.Semigroup ((<>))
 #endif
 
--- | Decode a message from its wire format.  Returns 'Left' if the decoding
--- fails.
+-- | Decode a message from its wire format using 'defaultRecursionLimit'.
+-- Returns 'Left' if the decoding fails.
 decodeMessage :: Message msg => B.ByteString -> Either String msg
-decodeMessage = Bytes.runParser parseMessage
+decodeMessage = decodeMessageWithRecursionLimit defaultRecursionLimit
+
+-- | Same as 'decodeMessage', but with an explicit maximum nesting depth for
+-- nested messages and groups.  Negative limits are treated as @0@.
+--
+-- Note that packed repeated scalar fields also use 'Bytes.isolate' and
+-- therefore count as one level against the limit (so a flat message containing
+-- packed repeated scalar fields requires a limit of at least @1@).  Raising
+-- the limit when decoding untrusted input increases worst-case stack and heap
+-- usage, as well as lookahead scanning time for nested tag-delimited groups.
+decodeMessageWithRecursionLimit :: Message msg => Int -> B.ByteString -> Either String msg
+decodeMessageWithRecursionLimit limit =
+    Bytes.runParserWithRecursionLimit limit parseMessage
 
 -- | Decode a message from its wire format.  Throws an error if the decoding
 -- fails.
@@ -54,11 +69,14 @@ buildMessageDelimited msg =
     let b = encodeMessage msg
     in Bytes.putVarInt (fromIntegral $ B.length b) <> Bytes.putBytes b
 
+-- | Decode a size-delimited message from the wire format, using the parser's
+-- remaining recursion depth budget.
 parseMessageDelimited :: Message msg => Parser msg
 parseMessageDelimited = do
     len <- Bytes.getVarInt
     bytes <- Bytes.getBytes $ fromIntegral len
-    either fail return $ decodeMessage bytes
+    limit <- remainingRecursionDepth
+    either fail return $ decodeMessageWithRecursionLimit limit bytes
 
 -- | Same as 'decodeMessage', but for delimited messages read through a
 -- 'Handle'.

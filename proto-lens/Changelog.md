@@ -1,6 +1,12 @@
 # Changelog for `proto-lens`
 
 ## Unreleased
+- Enforce a default recursion depth limit of 100 (`defaultRecursionLimit`) for
+  nested message and tag-delimited group decoding in
+  `Data.ProtoLens.Encoding.Parser.isolate` and
+  `Data.ProtoLens.Encoding.Wire.parseDelimited`, and export
+  `defaultRecursionLimit`, `runParserWithRecursionLimit`, and
+  `decodeMessageWithRecursionLimit` to configure the limit.
 - Add `Data.ProtoLens.Encoding.Wire.parseDelimited` for message fields with
   the Protobuf Editions feature `message_encoding = DELIMITED`.
 - Add `skipBytes`, `bytesRemaining` and `lookAhead` to

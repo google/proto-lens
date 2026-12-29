@@ -1,9 +1,12 @@
 -- | A custom parsing monad, optimized for speed.
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 module Data.ProtoLens.Encoding.Parser
     ( Parser
     , runParser
+    , runParserWithRecursionLimit
+    , defaultRecursionLimit
     , atEnd
     , isolate
     , getWord8
@@ -28,7 +31,12 @@ import System.IO.Unsafe (unsafePerformIO)
 
 import Data.ProtoLens.Encoding.Parser.Internal
 
--- | Evaluates a parser on the given input.
+-- | Default maximum nesting depth permitted for nested messages and groups,
+-- matching the default recursion limit in other Protobuf implementations.
+defaultRecursionLimit :: Int
+defaultRecursionLimit = 100
+
+-- | Evaluates a parser on the given input with 'defaultRecursionLimit'.
 --
 -- If the parser does not consume all of the input, the rest of the
 -- input is discarded and the parser still succeeds.  Parsers may use
@@ -37,15 +45,27 @@ import Data.ProtoLens.Encoding.Parser.Internal
 -- Values returned from actions in this monad will not hold onto the original
 -- ByteString, but rather make immutable copies of subsets of its bytes.
 runParser :: Parser a -> ByteString -> Either String a
-runParser (Parser m) b =
-    case unsafePerformIO $ B.unsafeUseAsCStringLen b
-            $ \(p, len) -> m (p `plusPtr` len) (castPtr p) of
+runParser = runParserWithRecursionLimit defaultRecursionLimit
+
+-- | Same as 'runParser', but with an explicit maximum recursion depth for
+-- nested 'isolate' and tag-delimited group parses.  Negative limits are
+-- treated as @0@.
+--
+-- Note that generated parsers for packed repeated scalar fields also use
+-- 'isolate' and therefore consume one level of the budget.  Raising the limit
+-- on untrusted input increases worst-case stack and heap usage, as well as
+-- lookahead scanning time for nested tag-delimited groups.
+runParserWithRecursionLimit :: Int -> Parser a -> ByteString -> Either String a
+runParserWithRecursionLimit limit (Parser m) b =
+    let !budget = max 0 limit
+    in case unsafePerformIO $ B.unsafeUseAsCStringLen b
+            $ \(p, len) -> m (p `plusPtr` len) (castPtr p) budget of
         ParseSuccess _ x -> Right x
         ParseFailure s -> Left s
 
 -- | Returns True if there is no more input left to consume.
 atEnd :: Parser Bool
-atEnd = Parser $ \end pos -> return $ ParseSuccess pos (pos == end)
+atEnd = Parser $ \end pos _ -> return $ ParseSuccess pos (pos == end)
 
 -- | Parse a one-byte word.
 getWord8 :: Parser Word8
@@ -89,15 +109,15 @@ skipBytes n = withSized n "skipBytes: Unexpected end of input"
 -- | Returns the number of bytes of input that remain to be consumed
 -- (within the innermost call to 'isolate', if any).
 bytesRemaining :: Parser Int
-bytesRemaining = Parser $ \end pos ->
+bytesRemaining = Parser $ \end pos _ ->
     return $ ParseSuccess pos (end `minusPtr` pos)
 
 -- | Runs the given parser without consuming any input.
 --
 -- If the given parser fails, then so does 'lookAhead'.
 lookAhead :: Parser a -> Parser a
-lookAhead (Parser m) = Parser $ \end pos -> do
-    r <- m end pos
+lookAhead (Parser m) = Parser $ \end pos remDepth -> do
+    r <- m end pos remDepth
     return $ case r of
         ParseSuccess _ x -> ParseSuccess pos x
         ParseFailure s -> ParseFailure s
@@ -112,7 +132,7 @@ lookAhead (Parser m) = Parser $ \end pos -> do
 -- @p `plusPtr` (len - 1)@, inclusive.
 withSized :: Int -> String -> (Ptr Word8 -> IO a) -> Parser a
 withSized len message f
-    | len >= 0 = Parser $ \end pos ->
+    | len >= 0 = Parser $ \end pos _ ->
         let pos' = pos `plusPtr'` len
         in if pos' > end
             then return $ ParseFailure message
@@ -125,19 +145,27 @@ withSized len message f
 -- consumed, 'atEnd' will return 'True' and other actions
 -- like 'getWord8' will act like there is no input remaining.
 --
+-- Each nested call to 'isolate' consumes one level of the parser's recursion
+-- depth budget (see 'defaultRecursionLimit' and
+-- 'runParserWithRecursionLimit') and fails if the budget is exhausted.
+-- Sequential calls share the caller's budget without accumulating depth.
+--
 -- Fails the parse if given a negative length.
 isolate :: Int -> Parser a -> Parser a
 isolate len (Parser m)
-    | len >= 0 = Parser $ \end pos ->
-        let end' = pos `plusPtr` len
-        in if end' > end
-            then return $ ParseFailure "isolate: unexpected end of input"
-            else m end' pos
+    | len >= 0 = Parser $ \end pos remDepth ->
+        if remDepth <= 0
+            then return $ ParseFailure "isolate: message recursion limit exceeded"
+            else let end' = pos `plusPtr` len
+                     !remDepth' = remDepth - 1
+                 in if end' > end
+                     then return $ ParseFailure "isolate: unexpected end of input"
+                     else m end' pos remDepth'
     | otherwise = fail "isolate: negative length"
 
 -- | If the parser fails, prepend an error message.
 (<?>) :: Parser a -> String -> Parser a
-Parser m <?> msg = Parser $ \end p -> wrap <$> m end p
+Parser m <?> msg = Parser $ \end p remDepth -> wrap <$> m end p remDepth
   where
     wrap (ParseFailure s) = ParseFailure (msg ++ ": " ++ s)
     wrap r = r

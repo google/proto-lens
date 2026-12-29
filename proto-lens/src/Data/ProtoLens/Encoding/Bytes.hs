@@ -16,6 +16,8 @@ module Data.ProtoLens.Encoding.Bytes(
     Parser,
     Builder,
     runParser,
+    runParserWithRecursionLimit,
+    defaultRecursionLimit,
     isolate,
     runBuilder,
     -- * Bytestrings

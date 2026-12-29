@@ -349,3 +349,16 @@ tests:
       - proto-lens-protobuf-types
       - proto-lens-protoc
       - proto-lens-tests
+
+  recursion_test:
+    main: recursion_test.hs
+    source-dirs: tests
+    ghc-options:
+      - -rtsopts
+      - '"-with-rtsopts=-K8M -M64M"'
+    dependencies:
+      - proto-lens-protobuf-types
+      - proto-lens-tests
+    generated-other-modules:
+      - Proto.Recursion
+      - Proto.Recursion_Fields

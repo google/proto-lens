@@ -18,4 +18,4 @@ import Data.ProtoLens.Encoding.Parser.Internal
 --   'runParser' will be sequenced according to their order in the Parser
 --   monad.
 unsafeLiftIO :: IO a -> Parser a
-unsafeLiftIO m = Parser $ \_ p -> ParseSuccess p <$> m
+unsafeLiftIO m = Parser $ \_ p _ -> ParseSuccess p <$> m
