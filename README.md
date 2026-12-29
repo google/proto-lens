@@ -63,11 +63,11 @@ For example, in `foo-bar-proto.cabal`:
     ...
     custom-setup
       setup-depends: base, Cabal, proto-lens-setup
-      build-tool-depends: proto-lens-protoc:proto-lens-protoc
 
     library
         exposed-modules: Proto.Foo.Bar, Proto.Foo.Bar_Fields
         autogen-modules: Proto.Foo.Bar, Proto.Foo.Bar_Fields
+        build-tool-depends: proto-lens-protoc:proto-lens-protoc
         build-depends: proto-lens-runtime, ...
 
 (**Note:** if you do not have `proto-lens-{runtime/setup}`, you are probably
@@ -86,6 +86,45 @@ file from each .proto file, and use it as part of building the
 library/executable/etc.
 
 See the `proto-lens-tests` package for some more detailed examples.
+
+### Using Cabal's `SetupHooks` (`build-type: Hooks`)
+`build-type: Hooks` is Cabal's more structured alternative to `build-type: Custom`, which
+integrates better with build systems. Prefer it if you already use a recent Cabal.
+
+Edit the `.cabal` file in the same way as above, except that you should specify
+`cabal-version: 3.14` and `build-type: Hooks`, and that the `custom-setup`
+clause depends on `proto-lens-setup-hooks` (and `Cabal-hooks`). Note that the
+generated modules must also be listed in `autogen-modules`. For example:
+
+    cabal-version: 3.14
+    name: foo-bar-proto
+    build-type: Hooks
+    extra-source-files: src/foo/bar.proto
+
+    custom-setup
+      setup-depends: base
+                   , Cabal-hooks
+                   , proto-lens-setup-hooks
+
+    library
+        exposed-modules: Proto.Foo.Bar
+                         Proto.Foo.Bar_Fields
+        autogen-modules: Proto.Foo.Bar
+                         Proto.Foo.Bar_Fields
+        build-tool-depends: proto-lens-protoc:proto-lens-protoc
+        build-depends: base
+                     , proto-lens-runtime
+                     , ...
+
+Next, write a `SetupHooks.hs` file that uses `Data.ProtoLens.SetupHooks` and
+specifies the directory containing the `.proto` files:
+
+    module SetupHooks where
+
+    import Data.ProtoLens.SetupHooks
+
+    setupHooks :: SetupHooks
+    setupHooks = protoLensSetupHooks "src"
 
 ## Manually running the protocol compiler
 Suppose you have a file `foo.proto`. Then to generate bindings, run:
