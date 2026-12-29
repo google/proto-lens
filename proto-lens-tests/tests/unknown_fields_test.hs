@@ -1,14 +1,21 @@
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 module Main (main) where
 
+import qualified Data.ByteString as B
 import Data.ByteString.Builder (Builder)
+import qualified Data.ByteString.Builder as Builder
 import Data.Either (isLeft)
+import Data.List (isPrefixOf, isSuffixOf)
 import Data.ProtoLens
 import qualified Data.ProtoLens.Encoding.Wire as Wire
 import qualified Data.Text.Lazy as LT
+import Data.Word (Word64)
 import Lens.Family2 ((&), (.~))
-import Test.Tasty.HUnit (testCase, (@=?))
+import Test.QuickCheck (arbitrary, choose, counterexample, forAll, (.&&.), (===))
+import Test.Tasty (testGroup)
+import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@=?))
 
 import Data.ProtoLens.TestUtil
 import Proto.UnknownFields
@@ -19,6 +26,7 @@ main = testMain
     [ testPreserveUnknownFields
     , testPreserveMismatchedFields
     , testUnknownGroup
+    , testUnknownLengthyNesting
     ]
 
 
@@ -111,3 +119,99 @@ testUnknownSerialization name msg ts bs = testCase name $ do
     renderIndenting ts @=? renderIndenting (pprintMessage msg)
     -- Can't decode unknown fields from text format
     satisfies isLeft (readMessage $ LT.pack $ show ts :: Either String msg)
+
+testUnknownLengthyNesting :: TestTree
+testUnknownLengthyNesting = testGroup "unknown length-delimited field nesting limit"
+    [ testProperty "depths 1..10 render as nested submessages" $
+        forAll (choose (1, 10)) $ \depth ->
+        forAll (choose (100, 1000 :: Word64)) $ \outerTag ->
+        forAll arbitrary $ \(leafVal :: Word64) ->
+            let leafBs = toStrictByteString (tagged 1 (VarInt leafVal))
+                wire = buildNestedUnknownLengthy outerTag depth leafBs
+                expectedDoc =
+                    expectedNestedDoc (show outerTag) depth
+                        (keyedInt "1" (fromIntegral leafVal))
+            in case decodeMessage wire :: Either String Raw of
+                Left err -> counterexample ("decodeMessage failed: " ++ err) False
+                Right msg ->
+                    renderIndenting (pprintMessage msg) === renderIndenting expectedDoc
+
+    , testCase "sibling unknown fields do not share depth budget" $ do
+        let child1 = buildNestedUnknownLengthy 2 9 leafVarInt
+            child2 = buildNestedUnknownLengthy 3 9 leafVarInt
+            wire = toStrictByteString $
+                tagged 202 (Lengthy (Builder.byteString child1 <> Builder.byteString child2))
+        msg <- decodeRaw wire
+        let expectedDoc = braced "202" $
+                expectedNestedDoc "2" 9 (keyedInt "1" 7)
+                $+$ expectedNestedDoc "3" 9 (keyedInt "1" 7)
+        renderIndenting expectedDoc @=? renderIndenting (pprintMessage msg)
+
+    , testCase "depth 11 falls back to raw bytes past level 10" $ do
+        let wire = buildNestedUnknownLengthy 200 11 leafVarInt
+        msg <- decodeRaw wire
+        -- Levels 1..10 parse as submessages; level 11's payload (0x08 0x07) is
+        -- rendered as an escaped byte string.
+        let expectedDoc = expectedNestedDoc "200" 10 (keyedStr "1" "\\010\\007")
+        renderIndenting expectedDoc @=? renderIndenting (pprintMessage msg)
+
+    , testProperty "depths above 10 cap nesting at 10 and fall back to bytes" $
+        forAll (choose (11, 25)) $ \depth ->
+        forAll (choose (100, 1000 :: Word64)) $ \outerTag ->
+            let wire = buildNestedUnknownLengthy outerTag depth leafVarInt
+                expectedPrefix = show outerTag ++ " { 1 { 1 { 1 { 1 { 1 { 1 { 1 { 1 { 1 { 1: \""
+                expectedSuffix = "\" } } } } } } } } } }"
+            in case decodeMessage wire :: Either String Raw of
+                Left err -> counterexample ("decodeMessage failed: " ++ err) False
+                Right msg ->
+                    let out = showMessageShort msg
+                    in counterexample ("output: " ++ out) $
+                        (expectedPrefix `isPrefixOf` out)
+                        .&&. (expectedSuffix `isSuffixOf` out)
+
+    , testCase "deeply nested payload (depth 50000) renders with bounded output" $ do
+        let wire = buildNestedUnknownLengthy 200 50000 leafVarInt
+        msg <- decodeRaw wire
+        let out = showMessage msg
+            expectedPrefix = "200 { 1 { 1 { 1 { 1 { 1 { 1 { 1 { 1 { 1 { 1: \""
+        assertBool ("unexpected prefix: " ++ take 80 (unwords (words out)))
+            (expectedPrefix `isPrefixOf` unwords (words out))
+        -- Raw byte escaping expands each byte by at most 4 chars (\NNN), so a
+        -- ~194 KB payload must remain well under 1 MiB.
+        assertBool ("output unexpectedly large: " ++ show (length out))
+            (length out < 1000000)
+    ]
+  where
+    -- Field 1, VarInt 7: 0x08 0x07.
+    leafVarInt :: B.ByteString
+    leafVarInt = toStrictByteString (tagged 1 (VarInt 7))
+
+    decodeRaw :: B.ByteString -> IO Raw
+    decodeRaw bs = case decodeMessage bs of
+        Right msg -> return msg
+        Left err -> assertFailure ("decodeMessage failed: " ++ err)
+
+    -- Build a wire payload with @depth@ nested unknown Lengthy wrappers around
+    -- @leafBs@ in O(depth) time and O(1) stack.  The outermost wrapper uses
+    -- @outerTag@ and all inner wrappers use tag 1.  Requires @depth >= 1@.
+    buildNestedUnknownLengthy :: Word64 -> Int -> B.ByteString -> B.ByteString
+    buildNestedUnknownLengthy outerTag depth leafBs =
+        toStrictByteString $
+            tagged outerTag (Lengthy (foldMap Builder.byteString innerHeaders
+                                          <> Builder.byteString leafBs))
+      where
+        innerHeaders = go (depth - 1) (B.length leafBs) []
+        go 0 _ acc = acc
+        go n !len acc =
+            -- Tag 1, wire type 2 (Lengthy): (1 << 3) | 2 = 0x0A.
+            let hdr = toStrictByteString (Builder.word8 0x0A <> varInt (fromIntegral len))
+            in go (n - 1) (len + B.length hdr) (hdr : acc)
+
+    -- Build the expected nested Doc for @outerTag@ wrapping @depth - 1@ levels
+    -- of tag 1 around @innerDoc@.  Requires @depth >= 1@.
+    expectedNestedDoc :: String -> Int -> Doc -> Doc
+    expectedNestedDoc outerTag depth innerDoc =
+        braced outerTag (go (depth - 1) innerDoc)
+      where
+        go 0 doc = doc
+        go n doc = braced "1" (go (n - 1) doc)

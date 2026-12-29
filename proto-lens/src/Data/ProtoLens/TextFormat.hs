@@ -67,20 +67,46 @@ import qualified Data.ProtoLens.TextFormat.Parser as Parser
 --   - edge cases of deserialization ("deserializeFrom")
 
 
--- | Pretty-print the given message into a human-readable form.
+-- Maximum total nesting depth budget for expanding google.protobuf.Any fields
+-- and speculatively re-parsing unknown Lengthy fields, matching Java and C++
+-- Protobuf (DEFAULT_RECURSION_LIMIT = 100).  Regular submessage fields count
+-- toward this budget (clamped at 0) while still printing normally past depth
+-- 100.
+maxMessageNestingDepth :: Int
+maxMessageNestingDepth = 100
+
+-- Maximum nesting depth for speculatively re-parsing unknown Lengthy fields
+-- as submessages, matching C++, Java, and upb Protobuf
+-- (kUnknownFieldRecursionLimit = 10).  Beyond this depth the payload is
+-- rendered as an opaque byte string.
+maxUnknownFieldNestingDepth :: Int
+maxUnknownFieldNestingDepth = 10
+
+-- | Pretty-print the given message into a human-readable form.  See
+-- 'pprintMessageWithRegistry' for nesting depth limits on unknown fields.
 pprintMessage :: Message msg => msg -> Doc
 pprintMessage = pprintMessageWithRegistry mempty
 
 -- | Pretty-print the given message into human-readable form, using the given
 -- 'Registry' to decode @google.protobuf.Any@ values.
+--
+-- Bounds @google.protobuf.Any@ expansion to 100 levels of message nesting
+-- (falling back to raw @type_url@ and @value@ fields) and speculative parsing
+-- of unknown length-delimited fields to at most 10 levels within that
+-- 100-level nesting budget (falling back to escaped byte strings).
 pprintMessageWithRegistry :: Message msg => Registry -> msg -> Doc
-pprintMessageWithRegistry reg msg
+pprintMessageWithRegistry = pprintMessageAtDepth maxMessageNestingDepth
+
+pprintMessageAtDepth :: Message msg => Int -> Registry -> msg -> Doc
+pprintMessageAtDepth remDepth reg msg
     -- Either put all fields together on a single line, or use a separate line
     -- for each field.  We use a single "sep" for all fields (and all elements
     -- of all the repeated fields) to avoid putting some repeated fields on one
     -- line and other fields on multiple lines, which is less readable.
-    = sep $ concatMap (pprintField reg msg) allFields
-              ++ map pprintTaggedValue (msg ^. unknownFields)
+    = sep $ concatMap (pprintField remDepth reg msg) allFields
+              ++ map (pprintTaggedValueAtDepth unknownDepth) (msg ^. unknownFields)
+  where
+    unknownDepth = min maxUnknownFieldNestingDepth remDepth
 
 -- | Convert the given message into a human-readable 'String'.
 showMessage :: Message msg => msg -> String
@@ -96,9 +122,9 @@ showMessageWithRegistry reg = render . pprintMessageWithRegistry reg
 showMessageShort :: Message msg => msg -> String
 showMessageShort = renderStyle (Style OneLineMode maxBound 1.5) . pprintMessage
 
-pprintField :: Registry -> msg -> FieldDescriptor msg -> [Doc]
-pprintField reg msg (FieldDescriptor name typeDescr accessor)
-    = map (pprintFieldValue reg name typeDescr) $ case accessor of
+pprintField :: Int -> Registry -> msg -> FieldDescriptor msg -> [Doc]
+pprintField remDepth reg msg (FieldDescriptor name typeDescr accessor)
+    = map (pprintFieldValue remDepth reg name typeDescr) $ case accessor of
         PlainField d f
             | Optional <- d, val == fieldDefault -> []
             | otherwise -> [val]
@@ -111,10 +137,11 @@ pprintField reg msg (FieldDescriptor name typeDescr accessor)
                                     & k .~ x
                                     & v .~ y
 
-pprintFieldValue :: Registry -> String -> FieldTypeDescriptor value -> value -> Doc
+pprintFieldValue :: Int -> Registry -> String -> FieldTypeDescriptor value -> value -> Doc
 -- Groups and DELIMITED message fields (GroupType) may also hold an Any.
-pprintFieldValue reg name field@(MessageField _) m
-  | Just AnyMessageDescriptor { anyTypeUrlLens, anyValueLens } <- matchAnyMessage field,
+pprintFieldValue remDepth reg name field@(MessageField _) m
+  | remDepth > 0,
+    Just AnyMessageDescriptor { anyTypeUrlLens, anyValueLens } <- matchAnyMessage field,
     typeUri <- view anyTypeUrlLens m,
     fieldData <- view anyValueLens m,
     Just (SomeMessageType (Proxy :: Proxy value')) <- lookupRegistered typeUri reg,
@@ -122,11 +149,11 @@ pprintFieldValue reg name field@(MessageField _) m
       pprintSubmessage name
           $ sep
             [ lbrack <> text (Text.unpack typeUri) <> rbrack <+> lbrace
-            , nest 2 (pprintMessageWithRegistry reg anyValue)
+            , nest 2 (pprintMessageAtDepth (remDepth - 1) reg anyValue)
             , rbrace ]
   | otherwise =
-      pprintSubmessage name (pprintMessageWithRegistry reg m)
-pprintFieldValue _ name (ScalarField f) x = named name $ pprintScalarValue f x
+      pprintSubmessage name (pprintMessageAtDepth (max 0 (remDepth - 1)) reg m)
+pprintFieldValue _ _ name (ScalarField f) x = named name $ pprintScalarValue f x
 
 named :: String -> Doc -> Doc
 named n x = text n <> colon <+> x
@@ -185,15 +212,17 @@ boolValue :: Bool -> Doc
 boolValue True = text "true"
 boolValue False = text "false"
 
-pprintTaggedValue :: TaggedValue -> Doc
-pprintTaggedValue (TaggedValue t wv) = case wv of
+pprintTaggedValueAtDepth :: Int -> TaggedValue -> Doc
+pprintTaggedValueAtDepth remDepth (TaggedValue t wv) = case wv of
     VarInt x -> named name $ primField x
     Fixed64 x -> named name $ primField x
     Fixed32 x -> named name $ primField x
-    Lengthy x -> case runParser parseFieldSet x of
-                  Left _ -> named name $ pprintByteString x
-                  Right ts -> pprintSubmessage name
-                                $ sep $ map pprintTaggedValue ts
+    Lengthy x
+      | remDepth > 0
+      , Right ts <- runParser parseFieldSet x ->
+          pprintSubmessage name
+            $ sep $ map (pprintTaggedValueAtDepth (remDepth - 1)) ts
+      | otherwise -> named name $ pprintByteString x
     -- TODO: implement better printing for unknown groups
     StartGroup -> named name $ text "start_group"
     EndGroup -> named name $ text "end_group"
