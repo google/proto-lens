@@ -1,0 +1,95 @@
+cabal-version: 1.12
+
+-- This file has been generated from package.yaml by hpack version 0.39.1.
+--
+-- see: https://github.com/sol/hpack
+
+name:           proto-lens-setup-hooks
+version:        0.1.0.0
+synopsis:       Cabal SetupHooks support for codegen with proto-lens.
+description:    This package provides support for Cabal's @build-type: Hooks@ for the 
+                @proto-lens@ package. It automatically generates Haskell source files 
+                from protocol buffer files (@.proto@).
+                .
+                To generate Haskell modules for a Cabal package, import
+                "Data.ProtoLens.SetupHooks" from the @SetupHooks.hs@ file. For example:
+                .
+                > module SetupHooks where
+                >
+                > import Data.ProtoLens.SetupHooks
+                >
+                > -- Here, "src" is the directory where .proto source files may be found
+                > setupHooks :: SetupHooks
+                > setupHooks = protoLensSetupHooks "src"
+                .
+                Then, edit the @.cabal@ file of your project to:
+                .
+                * Specify @cabal-version: 3.14@ and @build-type: Hooks@, and add a
+                  @custom-setup@ clause that depends on @base@, @Cabal-hooks@ and
+                  @proto-lens-setup-hooks@.
+                .
+                * List the .proto files in @extra-source-files@.  Note that the field belongs
+                  at the top level of the @.cabal@ file, rather than once per
+                  library\/executable\/etc.
+                .
+                * List the generated modules (e.g. @Proto.Foo.Bar@) in @exposed-modules@
+                  or @other-modules@, /and/ in @autogen-modules@, of the rule(s) that use
+                  them (e.g. the library or executables).  Additionally, add
+                  @proto-lens-runtime@ to the @build-depends@ of those rules, and
+                  @proto-lens-protoc:proto-lens-protoc@ to their @build-tool-depends@.
+                .
+                For example, in @foo-bar-proto.cabal@:
+                .
+                > cabal-version: 3.14
+                > name: foo-bar-proto
+                > build-type: Hooks
+                > extra-source-files: src/foo/bar.proto
+                >
+                > custom-setup
+                >   setup-depends: base
+                >                , Cabal-hooks
+                >                , proto-lens-setup-hooks
+                >
+                > library
+                >     exposed-modules: Proto.Foo.Bar
+                >                      Proto.Foo.Bar_Fields
+                >     autogen-modules: Proto.Foo.Bar
+                >                      Proto.Foo.Bar_Fields
+                >     build-tool-depends: proto-lens-protoc:proto-lens-protoc
+                >     build-depends: base
+                >                  , proto-lens-runtime
+                >                  , ...
+homepage:       https://github.com/google/proto-lens#readme
+bug-reports:    https://github.com/google/proto-lens/issues
+author:         Judah Jacobson
+maintainer:     proto-lens@googlegroups.com
+copyright:      Google Inc.
+license:        BSD3
+license-file:   LICENSE
+build-type:     Simple
+extra-source-files:
+    Changelog.md
+
+source-repository head
+  type: git
+  location: https://github.com/google/proto-lens
+  subdir: proto-lens-setup-hooks
+
+library
+  exposed-modules:
+      Data.ProtoLens.SetupHooks
+  other-modules:
+      Paths_proto_lens_setup_hooks
+  hs-source-dirs:
+      src
+  build-depends:
+      Cabal >=3.14 && <3.17
+    , Cabal-hooks >=3.14 && <3.17
+    , base >=4.10 && <4.23
+    , bytestring >=0.10 && <0.14
+    , directory >=1.2 && <1.4
+    , filepath >=1.4 && <1.6
+    , process >=1.2 && <1.7
+    , proto-lens-protoc >=0.4 && <0.10
+    , temporary >=1.2 && <1.4
+  default-language: Haskell2010
