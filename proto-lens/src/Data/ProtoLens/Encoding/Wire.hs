@@ -32,6 +32,7 @@ import Data.Word (Word8, Word32, Word64)
 
 import Data.ProtoLens.Encoding.Bytes
 import Data.ProtoLens.Encoding.Parser (bytesRemaining, lookAhead, skipBytes)
+import Data.ProtoLens.Encoding.Parser.Internal (remainingRecursionDepth)
 
 -- | A tag that identifies a particular field of the message when converting
 -- to/from the wire format.
@@ -138,28 +139,27 @@ parseMessageSetTaggedValueFromWire t =
 -- and then consumes the END_GROUP tag.
 --
 -- Fails if the given parser doesn't consume all of the bytes before the
--- END_GROUP tag, or if groups are nested more than 100 levels deep.
+-- END_GROUP tag, or if the parser's recursion depth limit is exceeded.
 parseDelimited :: Tag -> Parser a -> Parser a
 parseDelimited tag p = do
-    len <- lookAhead $ do
-        start <- bytesRemaining
-        end <- skipGroupFields (maxGroupDepth - 1) tag
-        return $! start - end
-    x <- isolate len $ do
-        r <- p
-        end <- atEnd
-        if end
-            then return r
-            else fail "parseDelimited: parser did not consume the whole group"
-    -- Consume the END_GROUP tag, which was already validated above
-    -- (and skipped inside 'lookAhead', which rewound the input).
-    _ <- getVarInt
-    return x
-
--- | Maximum nesting depth allowed when scanning delimited groups, matching the
--- default recursion limit in other Protobuf implementations.
-maxGroupDepth :: Int
-maxGroupDepth = 100
+    remDepth <- remainingRecursionDepth
+    if remDepth <= 0
+        then fail "parseDelimited: message recursion limit exceeded"
+        else do
+            len <- lookAhead $ do
+                start <- bytesRemaining
+                end <- skipGroupFields (remDepth - 1) tag
+                return $! start - end
+            x <- isolate len $ do
+                r <- p
+                end <- atEnd
+                if end
+                    then return r
+                    else fail "parseDelimited: parser did not consume the whole group"
+            -- Consume the END_GROUP tag, which was already validated above
+            -- (and skipped inside 'lookAhead', which rewound the input).
+            _ <- getVarInt
+            return x
 
 -- | Skips over the fields of a group with the given tag, including its
 -- END_GROUP tag.  Returns the number of bytes that remained just before

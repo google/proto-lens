@@ -1,6 +1,7 @@
 -- | Unit and property tests for our custom parsing monad.
 module Main (main) where
 
+import Control.Monad (replicateM_)
 import qualified Data.ByteString as B
 import Data.Either (isLeft)
 
@@ -82,7 +83,42 @@ testIsolate =
             == Right (bs, bs')
     , testProperty "negative length" $ \n ws ->
         n < 0 ==> counterexampleF isLeft $ runParser (isolate n getWord8) $ B.pack ws
+    , testProperty "nested up to defaultRecursionLimit" $ once $
+        runParser (nestedIsolate defaultRecursionLimit (return ())) B.empty
+            === Right ()
+    , testProperty "nested exceeding defaultRecursionLimit" $ once $
+        runParser (nestedIsolate (defaultRecursionLimit + 1) (return ())) B.empty
+            === Left "isolate: message recursion limit exceeded"
+    , testProperty "deeply nested rejected" $ once $
+        runParser (nestedIsolate 100000 (return ())) B.empty
+            === Left "isolate: message recursion limit exceeded"
+    , testProperty "sequential siblings do not accumulate depth" $ once $
+        runParser
+            (replicateM_ (defaultRecursionLimit * 3) (isolate 0 (return ())))
+            B.empty
+            === Right ()
+    , testProperty "custom recursion limit" $ \(NonNegative k) ->
+        let limit = k `mod` 250
+        in conjoin
+            [ runParserWithRecursionLimit limit (nestedIsolate limit (return ())) B.empty
+                === Right ()
+            , runParserWithRecursionLimit limit (nestedIsolate (limit + 1) (return ())) B.empty
+                === Left "isolate: message recursion limit exceeded"
+            ]
+    , testProperty "negative recursion limit treated as zero" $ \(Negative limit) ->
+        conjoin
+            [ runParserWithRecursionLimit limit (return ()) B.empty === Right ()
+            , runParserWithRecursionLimit limit (isolate 0 (return ())) B.empty
+                === Left "isolate: message recursion limit exceeded"
+            ]
+    , testProperty "unexpected end of input" $ \(Positive n) ->
+        runParser (isolate n (return ())) B.empty
+            === Left "isolate: unexpected end of input"
     ]
+
+nestedIsolate :: Int -> Parser a -> Parser a
+nestedIsolate 0 p = p
+nestedIsolate n p = isolate 0 (nestedIsolate (n - 1) p)
 
 testSkipBytes :: [TestTree]
 testSkipBytes =
@@ -127,6 +163,16 @@ testLookAhead =
     , testProperty "failure" $ \ws ->
         runParser (lookAhead (fail "abcde")) (B.pack ws)
             === (Left "abcde" :: Either String ())
+    , testProperty "preserves recursion budget" $ once $
+        runParserWithRecursionLimit 5
+            (lookAhead (nestedIsolate 5 (return ())) >> nestedIsolate 5 (return ()))
+            B.empty
+            === Right ()
+    , testProperty "enforces recursion budget" $ once $
+        runParserWithRecursionLimit 5
+            (lookAhead (nestedIsolate 6 (return ())))
+            B.empty
+            === Left "isolate: message recursion limit exceeded"
     ]
 
 -- Since this is a test, just implement the slow stack-heavy way.

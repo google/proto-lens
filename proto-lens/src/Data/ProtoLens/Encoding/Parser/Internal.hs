@@ -5,6 +5,7 @@
 module Data.ProtoLens.Encoding.Parser.Internal
     ( Parser(..)
     , ParseResult(..)
+    , remainingRecursionDepth
     ) where
 
 import Control.Monad (ap)
@@ -16,6 +17,7 @@ import Foreign.Ptr
 newtype Parser a = Parser
     { unParser :: Ptr Word8 -- End position of the input
                -> Ptr Word8 -- Current position in the input
+               -> Int       -- Remaining recursion depth budget
                -> IO (ParseResult a)
     }
 
@@ -31,10 +33,11 @@ instance Functor ParseResult where
     fmap _ (ParseFailure s) = ParseFailure s
 
 instance Functor Parser where
-    fmap f (Parser g) = Parser $ \end cur -> fmap f <$> g end cur
+    fmap f (Parser g) = Parser $ \end cur remDepth ->
+        fmap f <$> g end cur remDepth
 
 instance Applicative Parser where
-    pure x = Parser $ \_ cur -> return $ ParseSuccess cur x
+    pure x = Parser $ \_ cur _ -> return $ ParseSuccess cur x
     (<*>) = ap
 
 instance Monad Parser where
@@ -42,9 +45,14 @@ instance Monad Parser where
     fail = Fail.fail
 #endif
     return = pure
-    Parser f >>= g = Parser $ \end pos -> f end pos >>= \case
-        ParseSuccess pos' x -> unParser (g x) end pos'
+    Parser f >>= g = Parser $ \end pos remDepth -> f end pos remDepth >>= \case
+        ParseSuccess pos' x -> unParser (g x) end pos' remDepth
         ParseFailure s -> return $ ParseFailure s
 
 instance Fail.MonadFail Parser where
-    fail s = Parser $ \_ _ -> return $ ParseFailure s
+    fail s = Parser $ \_ _ _ -> return $ ParseFailure s
+
+-- | Returns the remaining recursion depth budget.
+remainingRecursionDepth :: Parser Int
+remainingRecursionDepth = Parser $ \_ pos remDepth ->
+    return $ ParseSuccess pos remDepth
